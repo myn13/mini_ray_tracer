@@ -12,6 +12,7 @@
 #include <fstream>
 #include <atomic>
 #include <thread>
+#include <cmath>
 class camera {
     private:
         vec3 u, v, w; // local coordinate system
@@ -63,77 +64,156 @@ class camera {
         ray get_ray_at(int i, int j) const {
             vec3 jitter(random_less_than_1() - 0.5, random_less_than_1() - 0.5, 0);
             point3 pixel_sample = pixel_00_at + (i + jitter.x()) * pixel_delta_u + (j + jitter.y()) * pixel_delta_v;
-            point3 ray_ori = defocus_angle <= 0 ? lookfrom : defocus_sample();
+            point3 ray_ori = defocus_angle <= 0.01 ? lookfrom : defocus_sample();
             vec3 ray_dir = pixel_sample - ray_ori;
             return ray(ray_ori, ray_dir);
         }
-        color direct_light_contribution(const hit_record& rec, const vec3& surface_normal, std::shared_ptr<lambertian>& mat, const hittable& world, std::shared_ptr<quad>& light) {
-            point3 light_point = light->sample_point();
-            vec3 to_light = light_point - rec.hit_point;
-            double distance_squared = to_light.length_squared();
-            vec3 light_direction = unit_vector(to_light);
-            hit_record shadow_record = rec;
-            ray shadow_ray = ray(rec.hit_point, to_light);
-            // if there is something block the path
-            if (world.get_hit(shadow_ray, INF, 0.001, shadow_record)) {
+        vec3 cosine_sample_hemisphere(const vec3& n) const {
+            vec3 local = random_cosine_direction();
+            vec3 w = n;
+            vec3 a = (std::fabs(w.x()) > 0.9) ? vec3(0, 1, 0) : vec3(1, 0, 0);
+            vec3 v = unit_vector(cross(w, a));
+            vec3 u = cross(w, v);
+            return unit_vector(u * local.x() + v * local.y() + w * local.z());
+        }
+        double cosine_pdf(const vec3& n, const vec3& direction) const {
+            double cosine = dot(n, unit_vector(direction));
+            return cosine <= 0 ? 0 : cosine / PI;
+        }
+        color finite_or_black(const color& c) const {
+            if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
                 return color(0, 0, 0);
             }
-            double light_cosine = fabs(dot(light->normal, light_direction))/to_light.length();
-            if (light_cosine < 1e-8) {
-                return color(0, 0, 0); // back face
+            return c;
+        }
+        color direct_light_contribution(const hit_record& rec, const vec3& surface_normal, std::shared_ptr<lambertian>& mat, const hittable& world) {
+            if (!light_quad) {
+                return color(0, 0, 0);
             }
-            double pdf = distance_squared / (light_cosine * light->quad_area());
+            point3 light_point = light_quad->sample_point();
+            vec3 to_light = light_point - rec.hit_point;
+            double distance = to_light.length();
+            if (distance < 1e-6) {
+                return color(0, 0, 0);
+            }
+            vec3 light_direction = to_light / distance;
+            double surface_cosine = std::max(0.0, dot(surface_normal, light_direction));
+            double light_cosine = std::fabs(dot(light_quad->normal, -light_direction));
+            if (surface_cosine <= 0 || light_cosine < 1e-8) {
+                return color(0, 0, 0);
+            }
+            hit_record shadow_record;
+            ray shadow_ray(rec.hit_point, light_direction);
+            if (world.get_hit(shadow_ray, distance - 0.001, 0.001, shadow_record)) {
+                return color(0, 0, 0);
+            }
+            double distance_squared = distance * distance;
+            distance_squared = std::max(distance * distance, 0.7);
+            double pdf = distance_squared / (light_cosine * light_quad->quad_area());
             if (pdf <= 0) {
                 return color(0, 0, 0);
             }
-            double surface_cosine = std::max(0.0, dot(surface_normal, light_direction));
             color brdf_value = mat->get_albedo() / PI;
-            color emitted = light->material_ptr->emitted(0, 0, light_point);
+            color emitted = light_quad->material_ptr->emitted(shadow_ray, rec, 0, 0, light_point);
             return emitted * brdf_value * surface_cosine / pdf;
         }
         color ray_color(const ray& r, const hittable& world, int depth, bool count_emission = true) {
             if (depth <= 0) {
-                // std::cout << "Depth exhausted\n";
                 return color(0, 0, 0);
             }
             hit_record rec;
             if (world.get_hit(r, INF, 0.001, rec)) {
                 ray scattered_ray;
                 color attenuation;
-                color color_from_emission = rec.mat->emitted(0.0, 0.0, rec.hit_point);
-                if(rec.mat->scatter(r, rec, attenuation, scattered_ray)) {
-                    color direct = color(0, 0, 0);
-                    auto lambert_mat = std::dynamic_pointer_cast<lambertian>(rec.mat);
-                    bool next_counts_emission = true;
-                    if (lambert_mat) {
-                        direct = direct_light_contribution(rec, rec.normal, lambert_mat, world, light_quad);
-                        next_counts_emission = false;
-                    } 
-                    color result = attenuation * ray_color(scattered_ray, world, depth - 1, next_counts_emission) + color_from_emission + direct;
-                    if (std::isnan(result.r) || std::isnan(result.g) || std::isnan(result.b)) {
-                        std::cout << "NaN detected!\n";
+                color color_from_emission = count_emission ? rec.mat->emitted(r, rec, 0.0, 0.0, rec.hit_point) : color(0, 0, 0);
+                auto lambert_mat = std::dynamic_pointer_cast<lambertian>(rec.mat);
+                if (lambert_mat) {
+                    color direct = direct_light_contribution(rec, rec.normal, lambert_mat, world);
+                    vec3 scatter_dir = cosine_sample_hemisphere(rec.normal);
+                    double pdf = cosine_pdf(rec.normal, scatter_dir);
+                    double surface_cosine = std::max(0.0, dot(rec.normal, scatter_dir));
+                    if (pdf <= 0 || surface_cosine <= 0) {
+                        return finite_or_black(color_from_emission + direct);
                     }
-                    return result;
-                } 
+                    scattered_ray = ray(rec.hit_point, scatter_dir);
+                    color brdf_value = lambert_mat->get_albedo() / PI;
+                    color indirect = brdf_value * surface_cosine * ray_color(scattered_ray, world, depth - 1, false) / pdf;
+                    return finite_or_black(color_from_emission + direct + indirect);
+                }
+                if (rec.mat->scatter(r, rec, attenuation, scattered_ray)) {
+                    return finite_or_black(attenuation * ray_color(scattered_ray, world, depth - 1, true) + color_from_emission);
+                }
                 return color_from_emission;
             } else {
                 return background;
             }
+        }
+        float compute_color_variance(std::vector<color>& sample_colors) {
+            if (sample_colors.size() <= 1) return 0.0f;
+            float n = static_cast<float> (sample_colors.size());
+            float mean_r = 0.0f;
+            float mean_g = 0.0f;
+            float mean_b = 0.0f;
+            for (const auto& col: sample_colors) {
+                mean_r += col.r;
+                mean_g += col.g;
+                mean_b += col.b;
+            }
+            mean_r /= n;
+            mean_g /= n;
+            mean_b /= n;
+
+            float var_r = 0.0f, var_g = 0.0f, var_b = 0.0f;
+            for (const auto& col : sample_colors) {
+                float dr = col.r - mean_r;
+                float dg = col.g - mean_g;
+                float db = col.b - mean_b;
+                
+                var_r += dr * dr;
+                var_g += dg * dg;
+                var_b += db * db;
+            }
+            
+            var_r /= (n - 1);
+            var_g /= (n - 1);
+            var_b /= (n - 1);
+            return (var_r + var_g + var_b) / 3.0f;
         }
         void render_tile(const tile& ti, const hittable& world, std::vector <uint8_t> &buffer) {
             int tile_w = ti.width;
             int tile_h = ti.height;
             int tile_x = ti.x;
             int tile_y = ti.y;
+
+            int min_spp = 8;
+            int max_spp = sample_per_pixel;
+            int batch_size = 8;
+            float error_threshold = 0.002f;
+
             for (int r = tile_y; r < tile_y + tile_h; ++r) {
                 for (int c = tile_x; c < tile_x + tile_w; ++c) {
                     color m(0, 0, 0);
-                    for (int s = 0; s < sample_per_pixel; ++s) {
-                        ray ra = get_ray_at(c, r);
-                        m += ray_color(ra, world, max_depth);
+                    std::vector<color> sample_colors;
+                    sample_colors.reserve(max_spp);
+                    int samples_taken = 0;
+                    for (int s = 0; s < max_spp; s += batch_size) {
+                        for (int b = 0; b < batch_size && (s + b) < max_spp; ++b) {
+                            ray ra = get_ray_at(c, r);
+                            color sample_color = ray_color(ra, world, max_depth);
+                            m += sample_color;
+                            sample_colors.push_back(sample_color);
+                            samples_taken++;
+                        }
+                        if (samples_taken >= min_spp) {
+                            float current_variance = compute_color_variance(sample_colors);
+                            if (current_variance < error_threshold) {
+                                break;
+                            }
+                        }
                     }
+                    
                     size_t index = static_cast<size_t>(r * image_width + c ) * 3;
-                    write_into_buffer(buffer, index, m, sample_per_pixel);
+                    write_into_buffer(buffer, index, m, samples_taken);
                 }
             }
         }
@@ -161,10 +241,10 @@ class camera {
         double vfov = 40;
         double focus_distance = 3.4; // world unit
         double defocus_angle = 0;
-        int image_width = 600; //pixel
-        int sample_per_pixel = 200;
+        int image_width = 1200; //pixel
+        int sample_per_pixel = 32;
         int max_depth = 50;
-        color background;
+        color background = color(0.7, 0.8, 1.0);
         std::shared_ptr<quad> light_quad; 
         camera() = default;
         camera(point3 lf, point3 la, vec3 v, double vf, double fd, double da, int iw, int spp, int md) {
@@ -178,34 +258,14 @@ class camera {
             sample_per_pixel = spp;
             max_depth = md;
         }
-        std::string output_path = "render_world.ppm";
         std::vector<uint8_t> buffer;
-        
-        void render(const hittable& world) {
+        void render(const hittable& world, std::string output_path) {
             initialize();
-            // first version: show ppm image
             std::ofstream out(output_path);
             if (!out) {
                 std::clog << "Failed to open output file: " << output_path << "\n";
                 return;
             }
-            // out << "P3\n" << image_width << ' ' << image_height << "\n255\n";
-            // for (int i = 0 ; i < image_height; ++i) {
-            //     for (int j = 0; j < image_width; ++j) {
-            //         color c(0,0,0);
-            //         size_t buffer_index = (static_cast<size_t>(i) * image_width + j) * 3;
-            //         for (int h = 0; h < sample_per_pixel; ++h) {
-            //             ray r = get_ray_at(j, i);
-            //             c += ray_color(r, world, max_depth);
-            //         }
-            //         // write_color_ppm(out, c, sample_per_pixel);
-            //         write_into_buffer(buffer, buffer_index, c, sample_per_pixel);
-            //     }
-            // }
-            // for (int i = 0; i < 101; ++i) {
-            //     std::cout << static_cast <int> (buffer[i]) << " ";
-            // }
-            // make workers
             buffer.resize(image_width * image_height * 3);
             auto tiles = compute_tile_list(image_width, image_height, 32);
             std::atomic<int> next_tile{0};
@@ -227,9 +287,6 @@ class camera {
                 th.join();
             }
             write_buffer_to_ppm(buffer, image_width, image_height, output_path);
-            // std::cout << "Using " << number_threads << " threads\n";
-            // std::cout << "Generated " << tiles.size() << " tiles\n";
-            // std::cout << std::endl;
         }
 };
 #endif
